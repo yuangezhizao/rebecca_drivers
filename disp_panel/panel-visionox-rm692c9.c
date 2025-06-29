@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 // https://oshwhub.com/ccrs/g1392fh101gg-003-qu-dong-ban
 // https://github.com/Cjiio/Linux-Kit-Core/blob/develop/u-boot-2021.10/include/cvitek/cvi_panels/dsi_visionox_rm692c9.h#L43
+// https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/gpu/drm/panel/panel-waveshare-dsi-v2.c
+// https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panel/panel-visionox-rm69299.c
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
@@ -35,40 +37,31 @@ static void visionox_rm692c9_panel_reset(struct visionox_rm692c9_panel *ctx)
 
 static void visionox_rm692c9_panel_on(struct mipi_dsi_multi_context *dsi_ctx)
 {
-	// mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xFE, 0x00);
-	// mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xC2, 0x08);
-	// mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x35, 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xFE, 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xC2, 0x08);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x35, 0x00);
 
-	// mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x51, 0x07, 0xFF);
-	// mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x11);  // exit sleep
-	// // mipi_dsi_msleep(dsi_ctx, 120);
-	// msleep(120);
-
-	// mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x29);  // display on
-	// // mipi_dsi_msleep(dsi_ctx, 80);
-	// msleep(80);
-
-	struct mipi_dsi_device *dsi = dsi_ctx->dsi;
-	u8 data1[] = { 0x00 };
-	u8 data2[] = { 0x08 };
-	u8 data3[] = { 0x00 };
-	u8 data4[] = { 0x07, 0xFF };
-
-	mipi_dsi_dcs_write(dsi, 0xFE, data1, sizeof(data1));
-	mipi_dsi_dcs_write(dsi, 0xC2, data2, sizeof(data2));
-	mipi_dsi_dcs_write(dsi, 0x35, data3, sizeof(data3));
-	mipi_dsi_dcs_write(dsi, 0x51, data4, sizeof(data4));
-
-	mipi_dsi_dcs_write(dsi, 0x11, NULL, 0);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x51, 0x07, 0xFF);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x11);
 	msleep(120);
 
-	mipi_dsi_dcs_write(dsi, 0x29, NULL, 0);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x29);
 	msleep(80);
 }
 
-static void visionox_rm692c9_panel_off(struct mipi_dsi_multi_context *dsi_ctx)
+static void visionox_rm692c9_panel_off(struct visionox_rm692c9_panel *ctx)
 {
-	printk(KERN_WARNING "panel off not implemented\n");
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+
+	msleep(120);
+
+	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+
+	msleep(120);
+
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 }
 
 static int visionox_rm692c9_panel_prepare(struct drm_panel *panel)
@@ -85,9 +78,8 @@ static int visionox_rm692c9_panel_prepare(struct drm_panel *panel)
 static int visionox_rm692c9_panel_unprepare(struct drm_panel *panel)
 {
 	struct visionox_rm692c9_panel *ctx = to_visionox_rm692c9_panel(panel);
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	visionox_rm692c9_panel_off(&dsi_ctx);
+	visionox_rm692c9_panel_off(ctx);
 
 	return 0;
 }
