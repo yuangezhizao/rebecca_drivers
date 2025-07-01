@@ -1,0 +1,20 @@
+MODULE_DRIVER_NAME = max17040-battery
+
+obj-m := $(MODULE_DRIVER_NAME).o
+
+KDIR := /lib/modules/$(shell uname -r)/build
+PWD := $(shell pwd)
+
+default:
+	$(MAKE) -C $(KDIR) M=$(PWD) modules
+	dtc -@ -I dts -O dtb -o $(MODULE_DRIVER_NAME).dtbo $(MODULE_DRIVER_NAME)-overlay.dts
+	
+clean:
+	$(MAKE) -C $(KDIR) M=$(PWD) clean
+	rm -f $(MODULE_DRIVER_NAME).dtbo
+
+install:
+	./install.sh
+
+uninstall:
+	./uninstall.sh
