@@ -12,3 +12,5 @@ Module.symvers
 
 # Device tree artifacts
 *.dtbo
+
+.vscode/
