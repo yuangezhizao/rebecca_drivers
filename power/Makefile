@@ -2,7 +2,7 @@ MODULE_DRIVER_NAME = max17040-battery
 
 obj-m := $(MODULE_DRIVER_NAME).o
 
-KDIR := /lib/modules/$(shell uname -r)/build
+KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(shell pwd)
 
 default:

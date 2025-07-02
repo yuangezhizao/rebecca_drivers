@@ -2,7 +2,7 @@ MODULE_DRIVER_NAME = panel-visionox-rm692c9
 
 obj-m := $(MODULE_DRIVER_NAME).o
 
-KDIR := /lib/modules/$(shell uname -r)/build
+KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(shell pwd)
 
 default:
