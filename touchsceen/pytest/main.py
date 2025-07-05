@@ -32,6 +32,18 @@ GDMA_CRC_PASS = 0x05E
 INFO_PTR_ADDR = 0x01B
 CRC_FIXED_VALUE = 0x800D800D
 
+# SPECIAL Resister
+SPECIAL_CHARGER_INFO = 0x4A
+GLOVE_TOUCH_CTRL = 0x4B
+GRAB_TOUCH_CTRL = 0xF6C
+
+SERIAL_SPI_EN = 0xFE4
+TC_CMD = 0xC00
+tc_device_ctl = 0x0
+tc_interrupt_ctl = 0x1
+tc_interrupt_status = 0x2
+tc_driving_ctl = 0x3
+
 
 class SW42000Version:
     """SW42000 版本信息"""
@@ -125,6 +137,48 @@ class SW42000:
     def set_debug(self, debug=True):
         """设置调试输出"""
         self.reg_debug = debug
+
+    def init(self):
+        # 示例1：硬件复位测试
+        print("\n1. 硬件复位测试...")
+        reset_result = self.reset()
+        if reset_result:
+            print("硬件复位成功")
+        else:
+            print("硬件复位失败")
+
+        # 示例2：总线读写测试
+        print("\n2. 总线读写测试...")
+        ic_test_result = self.ic_test(dfc_bus_test=True)
+        if ic_test_result == 0:
+            print("总线测试通过")
+        elif ic_test_result == IC_TEST_ADDR_NOT_VALID:
+            print("总线测试地址无效")
+        else:
+            print(f"总线测试失败，错误码: {ic_test_result}")
+
+        # 示例3：IC信息读取测试
+        print("\n3. IC信息读取测试...")
+        ic_info_result = self.ic_info()
+        if ic_info_result == 0:
+            print("IC信息读取成功")
+        else:
+            print(f"IC信息读取失败，错误码: {ic_info_result}")
+
+        # spi en 0
+        if not self.write_value(SERIAL_SPI_EN, 0x00):
+            print("SERIAL_SPI_EN 写入失败")
+        else:
+            print("SERIAL_SPI_EN 写入成功")
+
+        if not self.write_value(TC_CMD + tc_device_ctl, 0x00):
+            print("failed to write 'tc_device_ctrl'")
+
+        if not self.write_value(TC_CMD + tc_interrupt_ctl, 0x00):
+            print("failed to write 'tc_interrupt_ctrl'")
+
+        if not self.write_value(SPECIAL_CHARGER_INFO, 0x00):
+            print("failed to write 'spr_charger_sts'")
 
     def reset(self):
         """
@@ -589,30 +643,12 @@ if __name__ == "__main__":
 
         print("=== SW42000 触摸屏驱动测试 ===")
 
-        # 示例1：硬件复位测试
-        print("\n1. 硬件复位测试...")
-        reset_result = touch.reset()
-        if reset_result:
-            print("硬件复位成功")
-        else:
-            print("硬件复位失败")
+        touch.init()
 
-        # 示例2：总线读写测试
-        print("\n2. 总线读写测试...")
-        ic_test_result = touch.ic_test(dfc_bus_test=True)
-        if ic_test_result == 0:
-            print("总线测试通过")
-        elif ic_test_result == IC_TEST_ADDR_NOT_VALID:
-            print("总线测试地址无效")
-        else:
-            print(f"总线测试失败，错误码: {ic_test_result}")
-
-        # 示例3：IC信息读取测试
-        print("\n3. IC信息读取测试...")
-        ic_info_result = touch.ic_info()
-        if ic_info_result == 0:
-            print("IC信息读取成功")
-        else:
-            print(f"IC信息读取失败，错误码: {ic_info_result}")
+        while True:
+            try:
+                time.sleep(1)
+            except KeyboardInterrupt:
+                break
 
         print("\n=== 测试完成 ===")
