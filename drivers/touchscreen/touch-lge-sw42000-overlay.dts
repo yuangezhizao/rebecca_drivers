@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0
+// LG SW42000 Touchscreen Device Tree Overlay for Linux kernel 6.12
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target = <&i2c1>;
+
+		__overlay__ {
+			#address-cells = <1>;
+	    	#size-cells = <0>;
+				status = "okay";
+
+            sw42000: touchscreen@28 {
+                compatible = "lge_sub,sw42000_sub";
+                reg = <0x28>;
+                status = "okay";
+
+                // GPIO configuration (GPIO_ACTIVE_LOW = 1)
+                reset-gpios = <&gpio 27 0>; // Reset GPIO 27, active low
+                irq-gpios = <&gpio 17 0>; // IRQ GPIO 17, active low
+
+                // Interrupt configuration (IRQ_TYPE_EDGE_FALLING = 2)
+                // interrupt-parent = <&gpio>;
+                // interrupts = <17 2>; // GPIO 17, edge falling
+                // interrupt-names = "touch";
+
+                // Touchscreen properties
+                touchscreen-size-x = <1080>;
+                touchscreen-size-y = <1240>;
+                touchscreen-max-pressure = <255>;
+                touchscreen-fuzz-x = <0>;
+                touchscreen-fuzz-y = <0>;
+                touchscreen-fuzz-pressure = <0>;
+
+                // Driver specific properties
+                max_x = <1080>;
+                max_y = <1240>;
+                max_pressure = <255>;
+                max_width_major = <1080>;
+                max_width_minor = <1240>;
+                max_orientation = <90>;
+                max_id = <10>;
+                
+                // Hardware timing
+                hw_reset_delay = <40>;
+                sw_reset_delay = <40>;
+
+                // Feature flags
+                wakeup-source;
+                linux,input-no-autorepeat;
+			};
+		};
+	};
+
+    
+};

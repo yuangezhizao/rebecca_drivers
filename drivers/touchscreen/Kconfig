@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# LG SW42000 Touchscreen driver configuration
+#
+
+config TOUCHSCREEN_SW42000
+    tristate "LG SW42000 I2C touchscreen"
+    depends on I2C && INPUT
+    depends on GPIOLIB || COMPILE_TEST
+    select INPUT_MT
+    help
+      Say Y here if you have a LG SW42000 I2C touchscreen connected
+      to your system.
+
+      This driver supports the LG SW42000 I2C touchscreen controller
+      commonly found in various devices. It provides multi-touch
+      support with up to 10 touch points.
+
+      To compile this driver as a module, choose M here: the
+      module will be called sw42000_touchscreen.
+
+      If unsure, say N.
+
+config TOUCHSCREEN_SW42000_DEBUG
+    bool "LG SW42000 touchscreen debug support"
+    depends on TOUCHSCREEN_SW42000
+    help
+      Say Y here to enable debug support for the LG SW42000 touchscreen
+      driver. This will enable additional debug messages and sysfs
+      attributes for debugging purposes.
+
+      If unsure, say N. 
