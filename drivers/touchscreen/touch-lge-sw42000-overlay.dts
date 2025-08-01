@@ -8,7 +8,7 @@
 	compatible = "brcm,bcm2712";
 
 	fragment@0 {
-		target = <&i2c1>;
+		target = <&i2c0>;
 
 		__overlay__ {
 			#address-cells = <1>;
@@ -21,8 +21,8 @@
                 status = "okay";
 
                 // GPIO configuration (GPIO_ACTIVE_LOW = 1)
-                reset-gpios = <&gpio 27 0>; // Reset GPIO 27, active low
-                irq-gpios = <&gpio 17 0>; // IRQ GPIO 17, active low
+                reset-gpios = <&gpio 25 0>; // Reset GPIO 27, active low
+                irq-gpios = <&gpio 5 0>; // IRQ GPIO 17, active low
 
                 // Interrupt configuration (IRQ_TYPE_EDGE_FALLING = 2)
                 // interrupt-parent = <&gpio>;
