@@ -791,7 +791,7 @@
      bool enabled;
      int ret;
  
-     ret = kstrtobool(buf, &enabled);  // 修复：使用kstrtobool替代strtobool
+     ret = kstrtobool(buf, &enabled);  
      if (ret)
          return ret;
  
@@ -1005,7 +1005,8 @@
  };
  
  module_i2c_driver(opt3001_driver);
- 
- MODULE_LICENSE("GPL v2");
- MODULE_AUTHOR("Andreas Dannenberg <dannenberg@ti.com>");
- MODULE_DESCRIPTION("Texas Instruments OPT3001 Light Sensor Driver with Backlight Control");
+
+MODULE_INFO(depends, "industrialio");
+MODULE_LICENSE("GPL v2");
+MODULE_AUTHOR("Andreas Dannenberg <dannenberg@ti.com>");
+MODULE_DESCRIPTION("Texas Instruments OPT3001 Light Sensor Driver with Backlight Control");

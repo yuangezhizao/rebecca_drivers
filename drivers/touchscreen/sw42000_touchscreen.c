@@ -2,7 +2,7 @@
 #include <linux/stdarg.h>
 
 /* 调试开关 */
-#define SW42000_DEBUG 1
+#define SW42000_DEBUG 0
 
 /* SW42000协议定义 */
 #define SW42000_I2C_ADDR            0x28

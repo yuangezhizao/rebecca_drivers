@@ -21,11 +21,11 @@
                 status = "okay";
 
                 // GPIO configuration for interrupt (optional)
-                // irq-gpios = <&gpio 22 0>; // GPIO 22, active high
+                // irq-gpios = <&gpio 26 0>; // GPIO 26, active high
 
                 // Interrupt configuration (optional)
                 // interrupt-parent = <&gpio>;
-                // interrupts = <22 1>; // GPIO 22, rising edge
+                // interrupts = <26 1>; // GPIO 26, rising edge
 
                 // Backlight control configuration
                 backlight-control {

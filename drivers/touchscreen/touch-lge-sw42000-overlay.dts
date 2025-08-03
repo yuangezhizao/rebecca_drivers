@@ -14,14 +14,12 @@
             #address-cells = <1>;
             #size-cells = <0>;
             status = "okay";
-            clock-frequency = <50000>;  // 降低到50kHz避免仲裁问题
             
             sw42000: touchscreen@28 {
                 compatible = "lge_sub,sw42000_sub";
                 reg = <0x28>;
                 status = "okay";
 
-                // 修正GPIO配置 - 确保与注释一致
                 reset-gpios = <&gpio 25 1>;  // GPIO 25, active low
                 irq-gpios = <&gpio 5 0>;    // GPIO 5, active high
 
