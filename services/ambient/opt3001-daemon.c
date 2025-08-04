@@ -39,10 +39,12 @@
 #define MAX_LUX            10000.0
 #define MIN_BRIGHTNESS     10.0
 #define MAX_BRIGHTNESS     100.0
-#define TRANSITION_TIME    1.5 
-#define TRANSITION_FPS     120 
-#define BRIGHTNESS_DEADZONE 1.0
+#define TRANSITION_TIME    2.0   
+#define TRANSITION_FPS     60    
+#define BRIGHTNESS_DEADZONE 0.5  
 #define THRESHOLD_FACTOR   0.3      // 阈值设置因子（30%变化触发）
+#define CHECK_INTERVAL     5000     // 5秒检查一次
+#define THRESHOLD_UPDATE_INTERVAL 5000  // 5秒更新一次阈值
 
 // 全局变量
 static volatile int running = 1;
@@ -53,6 +55,9 @@ static char *backlight_path = NULL;
 static int max_brightness = 255;
 static pthread_mutex_t brightness_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t brightness_cond = PTHREAD_COND_INITIALIZER;
+static double last_check_time = 0;  
+static double last_threshold_update_time = 0;
+static double saved_smoothed_lux = -1.0;
 
 // 获取高精度时间（毫秒）
 double get_time_ms(void) {
@@ -107,14 +112,14 @@ int find_backlight(void);
 int set_brightness(double brightness_percent);
 double ease_in_out_sine(double t);
 double calculate_brightness(double lux);
-double smooth_lux_advanced(double new_lux);
+double smooth_lux(double new_lux);
 void *transition_thread(void *arg);
+void periodic_check(void);
 
 // 信号处理
 void signal_handler(int sig) {
     syslog(LOG_INFO, "收到退出信号 %d", sig);
     running = 0;
-    // 唤醒可能正在等待的线程
     pthread_cond_broadcast(&brightness_cond);
 }
 
@@ -163,16 +168,40 @@ uint16_t calculate_threshold_register(double lux_value) {
 
 // 配置中断阈值
 void configure_thresholds(double current_lux) {
-    // 使用更小的阈值因子，提高灵敏度
-    double factor = THRESHOLD_FACTOR;
+    double factor;
     
-    // 在暗环境下使用更小的阈值
-    if (current_lux < 50) {
-        factor = 0.2;  // 20%变化就触发
+    // 根据光照度范围动态调整因子
+    if (current_lux < 20) {
+        factor = 0.6;  // 极暗环境，更大的触发范围
+    } else if (current_lux < 50) {
+        factor = 0.5;  // 暗环境
+    } else if (current_lux < 200) {
+        factor = 0.4;  // 较暗环境
+    } else if (current_lux < 1000) {
+        factor = 0.3;  // 正常环境
+    } else {
+        factor = 0.25; // 明亮环境，更精细的控制
     }
     
     double low_threshold = current_lux * (1 - factor);
     double high_threshold = current_lux * (1 + factor);
+    
+    // 确保最小阈值范围，防止在极暗环境下阈值设置错误
+    if (current_lux < 20) {
+        low_threshold = fmax(0.01, current_lux * 0.4);
+        high_threshold = fmax(current_lux * 3, 50.0);
+    } else if (current_lux < 100) {
+        double min_range = 50.0;
+        if (high_threshold - low_threshold < min_range) {
+            high_threshold = current_lux + min_range / 2;
+            low_threshold = fmax(0.01, current_lux - min_range / 2);
+        }
+    }
+    
+    // 最终验证：确保高阈值大于低阈值
+    if (high_threshold <= low_threshold) {
+        high_threshold = low_threshold + 10.0;
+    }
     
     // 限制范围
     low_threshold = fmax(0.01, low_threshold);
@@ -188,7 +217,7 @@ void configure_thresholds(double current_lux) {
            low_threshold, high_threshold, current_lux, factor * 100);
 }
 
-// 初始化GPIO（使用事件接口）- 优化版
+// 初始化GPIO - 使用下降沿触发
 int init_gpio(void) {
     struct gpioevent_request req;
     
@@ -201,7 +230,7 @@ int init_gpio(void) {
     memset(&req, 0, sizeof(req));
     req.lineoffset = INT_PIN;
     req.handleflags = GPIOHANDLE_REQUEST_INPUT | GPIOHANDLE_REQUEST_BIAS_PULL_UP;
-    req.eventflags = GPIOEVENT_REQUEST_BOTH_EDGES;  // 改为双边沿触发，提高响应
+    req.eventflags = GPIOEVENT_REQUEST_FALLING_EDGE;  // 只检测下降沿
     strcpy(req.consumer_label, "opt3001-daemon");
     
     if (ioctl(gpio_chip_fd, GPIO_GET_LINEEVENT_IOCTL, &req) < 0) {
@@ -213,39 +242,35 @@ int init_gpio(void) {
     gpio_fd = req.fd;
     close(gpio_chip_fd);
     
-    syslog(LOG_INFO, "GPIO%d事件监听初始化完成", INT_PIN);
+    syslog(LOG_INFO, "GPIO%d中断配置完成", INT_PIN);
     return 0;
 }
 
-// 等待GPIO中断 - 优化版
+// 等待GPIO中断
 int wait_for_interrupt(int timeout_ms) {
     struct pollfd pfd;
     struct gpioevent_data event;
     
     pfd.fd = gpio_fd;
-    pfd.events = POLLIN | POLLPRI;  // 添加POLLPRI提高优先级
+    pfd.events = POLLIN;
     pfd.revents = 0;
     
     int ret = poll(&pfd, 1, timeout_ms);
     
-    if (ret > 0) {
-        // 读取所有待处理的事件
-        while (read(gpio_fd, &event, sizeof(event)) == sizeof(event)) {
-            // 只处理下降沿
-            if (event.id == GPIOEVENT_EVENT_FALLING_EDGE) {
-                return 1;
-            }
+    if (ret > 0 && (pfd.revents & POLLIN)) {
+        if (read(gpio_fd, &event, sizeof(event)) == sizeof(event)) {
+            return 1;
         }
     }
     
     return 0;
 }
 
-// 处理中断（优化版）
+// 处理中断
 void handle_interrupt(void) {
     double current_time = get_time_ms();
     
-    // 防抖：减少到50ms
+    // 防抖：50ms
     if (current_time - state.last_interrupt_time < 50) {  
         return;
     }
@@ -253,23 +278,23 @@ void handle_interrupt(void) {
     state.last_interrupt_time = current_time;
     state.interrupt_count++;
     
-    // 读取当前状态
+    // 先读取结果寄存器清除中断
+    uint16_t result = i2c_read_word(i2c_fd, OPT3001_REG_RESULT);
+    
+    // 读取配置寄存器
     uint16_t config = i2c_read_word(i2c_fd, OPT3001_REG_CONFIG);
-    double lux = read_lux();
+    
+    // 从结果寄存器获取光照度
+    int exponent = (result & 0xF000) >> 12;
+    int mantissa = result & 0x0FFF;
+    double lux = 0.01 * pow(2, exponent) * mantissa;
     
     syslog(LOG_DEBUG, "中断 #%d: 光照度=%.1f lux, 配置=0x%04X", 
            state.interrupt_count, lux, config);
     
-    // 检查中断类型
-    if (config & 0x0020) {  // FL: 低限标志
-        syslog(LOG_INFO, "光照度低于阈值: %.1f lux", lux);
-    }
-    if (config & 0x0040) {  // FH: 高限标志
-        syslog(LOG_INFO, "光照度高于阈值: %.1f lux", lux);
-    }
-    
     // 更新平滑值
-    double smoothed = smooth_lux_advanced(lux);
+    double smoothed = smooth_lux(lux);
+    saved_smoothed_lux = smoothed;
     
     // 计算新的目标亮度
     double new_target = calculate_brightness(smoothed);
@@ -277,11 +302,9 @@ void handle_interrupt(void) {
     pthread_mutex_lock(&brightness_lock);
     if (fabs(new_target - state.target_brightness) > BRIGHTNESS_DEADZONE) {
         state.target_brightness = new_target;
-        state.transitioning = 0;  // 重新开始过渡
+        state.transitioning = 0;  // 重置过渡状态
         syslog(LOG_INFO, "光照度: %.1f lux (平滑: %.1f), 目标亮度: %.1f%%", 
                lux, smoothed, new_target);
-        
-        // 唤醒过渡线程
         pthread_cond_signal(&brightness_cond);
     }
     pthread_mutex_unlock(&brightness_lock);
@@ -289,11 +312,16 @@ void handle_interrupt(void) {
     // 基于新的光照度重新配置阈值
     configure_thresholds(smoothed);
     
-    // 清除中断标志（通过读取结果寄存器）
-    i2c_read_word(i2c_fd, OPT3001_REG_RESULT);
+    // 更新阈值更新时间
+    last_threshold_update_time = current_time;
+    
+    // 如果有中断标志，重新配置中断模式
+    if (config & 0x0060) {  // FL或FH标志
+        i2c_write_word(i2c_fd, OPT3001_REG_CONFIG, OPT3001_CONFIG_INT_MODE);
+    }
 }
 
-// 初始化OPT3001（中断模式）
+// 初始化OPT3001
 int init_opt3001(void) {
     char filename[20];
     
@@ -310,6 +338,10 @@ int init_opt3001(void) {
         return -1;
     }
     
+    // 读取设备ID验证
+    uint16_t device_id = i2c_read_word(i2c_fd, OPT3001_REG_DEVICE_ID);
+    syslog(LOG_INFO, "OPT3001设备ID: 0x%04X", device_id);
+    
     // 先配置为连续模式读取初始值
     i2c_write_word(i2c_fd, OPT3001_REG_CONFIG, OPT3001_CONFIG_CONT_MODE);
     usleep(200000);  // 等待一次转换
@@ -317,17 +349,23 @@ int init_opt3001(void) {
     // 读取初始光照度
     double initial_lux = read_lux();
     state.smoothed_lux = initial_lux;
+    saved_smoothed_lux = initial_lux;
     syslog(LOG_INFO, "初始光照度: %.1f lux", initial_lux);
+    
+    // 根据初始光照度立即设置屏幕亮度
+    double initial_brightness = calculate_brightness(initial_lux);
+    syslog(LOG_INFO, "根据光照度设置初始亮度: %.1f%%", initial_brightness);
+    
+    // 直接设置亮度，不需要过渡
+    state.current_brightness = initial_brightness;
+    state.target_brightness = initial_brightness;
+    set_brightness(initial_brightness);
     
     // 设置初始阈值
     configure_thresholds(initial_lux);
     
     // 配置为中断模式
     i2c_write_word(i2c_fd, OPT3001_REG_CONFIG, OPT3001_CONFIG_INT_MODE);
-    
-    // 读取设备ID验证
-    uint16_t device_id = i2c_read_word(i2c_fd, OPT3001_REG_DEVICE_ID);
-    syslog(LOG_INFO, "OPT3001设备ID: 0x%04X", device_id);
     
     return 0;
 }
@@ -362,7 +400,7 @@ double get_current_brightness(void) {
 int find_backlight(void) {
     DIR *dir;
     struct dirent *ent;
-    char path[512];  // 增大缓冲区
+    char path[512];
     int found = 0;
     
     dir = opendir("/sys/class/backlight");
@@ -388,13 +426,8 @@ int find_backlight(void) {
                 fscanf(fp, "%d", &max_brightness);
                 fclose(fp);
                 
-                // 读取当前亮度
-                double current = get_current_brightness();
-                state.current_brightness = current;
-                state.target_brightness = current;
-                
-                syslog(LOG_INFO, "找到DSI背光设备: %s, 最大亮度: %d, 当前亮度: %.1f%%", 
-                       backlight_path, max_brightness, current);
+                syslog(LOG_INFO, "找到DSI背光设备: %s, 最大亮度: %d", 
+                       backlight_path, max_brightness);
                 found = 1;
                 break; 
             }
@@ -416,7 +449,7 @@ int set_brightness(double brightness_percent) {
     int brightness_value = (int)round(max_brightness * brightness_percent / 100.0);
     brightness_value = brightness_value < 0 ? 0 : (brightness_value > max_brightness ? max_brightness : brightness_value);
     
-    // 避免重复写入相同值
+    // 只在值真正改变时才写入
     if (brightness_value == state.last_written_brightness) {
         return 0;
     }
@@ -437,7 +470,7 @@ int set_brightness(double brightness_percent) {
     return 0;
 }
 
-// 更平滑的缓动函数
+// 正弦缓动函数
 double ease_in_out_sine(double t) {
     return -(cos(M_PI * t) - 1) / 2;
 }
@@ -449,120 +482,161 @@ double calculate_brightness(double lux) {
     } else if (lux >= MAX_LUX) {
         return MAX_BRIGHTNESS;
     } else {
-        // 使用更平缓的对数曲线
+        // 对数曲线映射
         double log_lux = log10(lux);
         double log_min = log10(MIN_LUX);
         double log_max = log10(MAX_LUX);
         
-        // 归一化到0-1
         double normalized = (log_lux - log_min) / (log_max - log_min);
-        
-        // 使用更平缓的S曲线
-        double curved = 1.0 / (1.0 + exp(-5.0 * (normalized - 0.5)));
+        double curved = 1.0 / (1.0 + exp(-6 * (normalized - 0.5)));
         
         return MIN_BRIGHTNESS + (MAX_BRIGHTNESS - MIN_BRIGHTNESS) * curved;
     }
 }
 
-// 改进的光照度平滑 - 减少历史数据权重，提高响应速度
-double smooth_lux_advanced(double new_lux) {
+// 光照度平滑
+double smooth_lux(double new_lux) {
     // 添加到历史记录
     state.last_lux_values[state.lux_index] = new_lux;
     state.lux_index = (state.lux_index + 1) % 10;
     if (state.lux_count < 10) state.lux_count++;
     
-    // 只使用最近的3个值，提高响应速度
-    int samples_to_use = state.lux_count < 3 ? state.lux_count : 3;
+    // 使用加权平均
     double weighted_sum = 0;
     double weight_total = 0;
     
-    for (int i = 0; i < samples_to_use; i++) {
+    for (int i = 0; i < state.lux_count; i++) {
         int idx = (state.lux_index - 1 - i + 10) % 10;
-        double weight = exp(-i * 0.5);  // 更陡的衰减，让新值权重更高
+        double weight = exp(-i * 0.3);
         weighted_sum += state.last_lux_values[idx] * weight;
         weight_total += weight;
     }
     
-    return weighted_sum / weight_total;
+    state.smoothed_lux = weighted_sum / weight_total;
+    return state.smoothed_lux;
 }
 
-// 更快速的缓动函数 - 使用二次函数代替正弦
-double ease_in_out_quad(double t) {
-    if (t < 0.5) {
-        return 2 * t * t;
-    } else {
-        return -1 + (4 - 2 * t) * t;
-    }
-}
-
-// 过渡线程 - 优化版
+// 过渡线程
 void *transition_thread(void *arg) {
-    struct timespec req = {0, 1000000000 / TRANSITION_FPS}; // 纳秒
+    struct timespec req = {0, 1000000000 / TRANSITION_FPS};
     
     while (running) {
         pthread_mutex_lock(&brightness_lock);
         
-        // 等待亮度变化信号
-        while (running && fabs(state.target_brightness - state.current_brightness) <= BRIGHTNESS_DEADZONE) {
-            pthread_cond_wait(&brightness_cond, &brightness_lock);
-        }
-        
-        if (!running) {
-            pthread_mutex_unlock(&brightness_lock);
-            break;
-        }
-        
-        // 开始新的过渡
-        if (!state.transitioning) {
-            state.transitioning = 1;
-            state.transition_start_time = get_time_ms();
-            state.transition_start_brightness = state.current_brightness;
-            syslog(LOG_DEBUG, "开始平滑过渡: %.2f%% -> %.2f%%", 
-                   state.current_brightness, state.target_brightness);
-        }
-        
-        pthread_mutex_unlock(&brightness_lock);
-        
-        // 执行过渡动画
-        while (state.transitioning && running) {
-            pthread_mutex_lock(&brightness_lock);
+        // 检查是否需要开始新的过渡
+        double diff = fabs(state.target_brightness - state.current_brightness);
+        if (diff > BRIGHTNESS_DEADZONE) {
+            if (state.transition_start_time == 0) {
+                state.transition_start_time = get_time_ms();
+                state.transition_start_brightness = state.current_brightness;
+                syslog(LOG_DEBUG, "开始过渡: %.2f%% -> %.2f%%", 
+                       state.current_brightness, state.target_brightness);
+            }
             
-            double elapsed_ms = get_time_ms() - state.transition_start_time;
-            double progress = fmin(elapsed_ms / (TRANSITION_TIME * 1000.0), 1.0);
+            // 执行过渡
+            double elapsed = (get_time_ms() - state.transition_start_time) / 1000.0;
+            double progress = fmin(elapsed / TRANSITION_TIME, 1.0);
             
-            // 使用更快的缓动函数
-            double eased_progress = ease_in_out_quad(progress);
+            // 使用缓动函数
+            double eased_progress = ease_in_out_sine(progress);
             
             // 计算当前亮度
-            double new_brightness = state.transition_start_brightness + 
+            state.current_brightness = state.transition_start_brightness + 
                 (state.target_brightness - state.transition_start_brightness) * eased_progress;
             
-            // 降低更新阈值到0.2%，使过渡更平滑
-            if (fabs(new_brightness - state.current_brightness) > 0.2) {
-                state.current_brightness = new_brightness;
-                set_brightness(state.current_brightness);
-            }
+            // 设置亮度
+            set_brightness(state.current_brightness);
             
             // 检查是否完成过渡
             if (progress >= 1.0) {
                 state.current_brightness = state.target_brightness;
-                state.transitioning = 0;
-                set_brightness(state.current_brightness);  // 确保设置到最终值
+                state.transition_start_time = 0;
                 syslog(LOG_DEBUG, "过渡完成: %.2f%%", state.current_brightness);
             }
-            
-            pthread_mutex_unlock(&brightness_lock);
-            
-            if (state.transitioning) {
-                nanosleep(&req, NULL);  // 过渡期间的帧率控制
-            }
+        } else {
+            // 等待新的亮度变化
+            state.transition_start_time = 0;
+            pthread_cond_wait(&brightness_cond, &brightness_lock);
+        }
+        
+        pthread_mutex_unlock(&brightness_lock);
+        
+        if (state.transition_start_time > 0) {
+            nanosleep(&req, NULL);
         }
     }
     
     return NULL;
 }
 
-// 主循环（优化版）
+// 定期检查
+void periodic_check(void) {
+    double current_time = get_time_ms();
+    
+    // 定期检查光照度变化
+    if (current_time - last_check_time >= CHECK_INTERVAL) {
+        last_check_time = current_time;
+        
+        // 主动读取光照度
+        double lux = read_lux();
+        double smoothed = smooth_lux(lux);
+        
+        // 检查是否有显著变化
+        if (saved_smoothed_lux > 0) {
+            double change_ratio = fabs(smoothed - saved_smoothed_lux) / saved_smoothed_lux;
+            if (change_ratio > 0.5) {  // 变化超过50%
+                syslog(LOG_INFO, "定期检查发现光照度显著变化: %.1f -> %.1f lux", 
+                       saved_smoothed_lux, smoothed);
+                
+                // 更新状态
+                saved_smoothed_lux = smoothed;
+                double new_target = calculate_brightness(smoothed);
+                
+                pthread_mutex_lock(&brightness_lock);
+                if (fabs(new_target - state.target_brightness) > BRIGHTNESS_DEADZONE) {
+                    state.target_brightness = new_target;
+                    state.transition_start_time = 0;  // 重置过渡
+                    pthread_cond_signal(&brightness_cond);
+                    syslog(LOG_INFO, "更新目标亮度: %.1f%%", new_target);
+                }
+                pthread_mutex_unlock(&brightness_lock);
+                
+                // 重新配置阈值
+                configure_thresholds(smoothed);
+                last_threshold_update_time = current_time;
+                
+                // 清除可能的锁存中断
+                i2c_read_word(i2c_fd, OPT3001_REG_RESULT);
+                i2c_write_word(i2c_fd, OPT3001_REG_CONFIG, OPT3001_CONFIG_INT_MODE);
+            }
+        } else {
+            saved_smoothed_lux = smoothed;
+        }
+    }
+    
+    // 定期更新阈值
+    if (current_time - last_threshold_update_time >= THRESHOLD_UPDATE_INTERVAL) {
+        last_threshold_update_time = current_time;
+        
+        // 读取当前光照度
+        double lux = read_lux();
+        double smoothed = smooth_lux(lux);
+        
+        // 更新平滑值
+        saved_smoothed_lux = smoothed;
+        
+        syslog(LOG_INFO, "定期更新阈值，当前光照度: %.1f lux", smoothed);
+        
+        // 重新配置阈值
+        configure_thresholds(smoothed);
+        
+        // 清除可能的锁存中断并重新配置
+        i2c_read_word(i2c_fd, OPT3001_REG_RESULT);
+        i2c_write_word(i2c_fd, OPT3001_REG_CONFIG, OPT3001_CONFIG_INT_MODE);
+    }
+}
+
+// 主函数
 int main(int argc, char *argv[]) {
     int quiet = 0;
     int verbose = 0;
@@ -585,22 +659,24 @@ int main(int argc, char *argv[]) {
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
     
-    // 初始化设备
-    if (init_gpio() < 0) {
-        syslog(LOG_ERR, "初始化GPIO失败");
+    // 1. 首先查找背光设备
+    if (find_backlight() < 0) {
+        syslog(LOG_ERR, "查找背光设备失败");
         return 1;
     }
     
+    // 2. 初始化GPIO
+    if (init_gpio() < 0) {
+        syslog(LOG_ERR, "初始化GPIO失败");
+        free(backlight_path);
+        return 1;
+    }
+    
+    // 3. 最后初始化OPT3001（这样就能正确设置初始亮度了）
     if (init_opt3001() < 0) {
         syslog(LOG_ERR, "初始化OPT3001失败");
         close(gpio_fd);
-        return 1;
-    }
-    
-    if (find_backlight() < 0) {
-        syslog(LOG_ERR, "查找背光设备失败");
-        close(i2c_fd);
-        close(gpio_fd);
+        free(backlight_path);
         return 1;
     }
     
@@ -610,24 +686,35 @@ int main(int argc, char *argv[]) {
         syslog(LOG_ERR, "创建过渡线程失败");
         close(i2c_fd);
         close(gpio_fd);
+        free(backlight_path);
         return 1;
     }
     
     syslog(LOG_INFO, "OPT3001亮度控制服务已启动（中断模式）");
+    syslog(LOG_INFO, "等待GPIO%d中断...", INT_PIN);
+    
+    // 记录初始时间
+    last_check_time = get_time_ms();
+    last_threshold_update_time = get_time_ms();
     
     // 主循环：等待中断
     while (running) {
-        // 等待GPIO中断，超时10秒用于定期检查
-        if (wait_for_interrupt(10000)) {
+        // 等待GPIO中断，超时500ms
+        if (wait_for_interrupt(500)) {
             handle_interrupt();
-        } else {
-            // 超时检查，可以用于健康监控
-            syslog(LOG_DEBUG, "主循环心跳");
+        }
+        
+        // 定期检查（包含阈值更新）
+        periodic_check();
+        
+        // 状态监控
+        if (state.interrupt_count > 0 && state.interrupt_count % 10 == 0) {
+            syslog(LOG_DEBUG, "已处理 %d 次中断", state.interrupt_count);
         }
     }
     
     // 清理
-    pthread_cond_broadcast(&brightness_cond);  // 确保线程能退出
+    pthread_cond_broadcast(&brightness_cond);
     pthread_join(tid, NULL);
     pthread_cond_destroy(&brightness_cond);
     pthread_mutex_destroy(&brightness_lock);

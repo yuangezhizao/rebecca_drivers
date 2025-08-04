@@ -204,9 +204,22 @@ class GPIO26Tester:
         choice = input("请选择 (1-3): ")
         
         if choice == '1':
-            # 自动设置
-            low_threshold = max(10, current_lux * 0.5)  # 当前值的50%
-            high_threshold = min(10000, current_lux * 2)  # 当前值的200%
+            # 自动设置 - 修复版
+            if current_lux < 20:
+                # 极暗环境特殊处理
+                low_threshold = max(0.01, current_lux * 0.5)
+                high_threshold = max(current_lux * 3, 50.0)  # 至少50 lux
+            else:
+                low_threshold = max(10, current_lux * 0.5)
+                high_threshold = current_lux * 2
+            
+            # 确保高阈值大于低阈值
+            if high_threshold <= low_threshold:
+                high_threshold = low_threshold + 10.0
+            
+            # 限制最大值
+            high_threshold = min(10000, high_threshold)
+            
             print(f"\n自动设置阈值：")
             print(f"  低阈值: {low_threshold:.1f} lux")
             print(f"  高阈值: {high_threshold:.1f} lux")

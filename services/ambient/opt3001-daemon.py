@@ -128,6 +128,10 @@ class InterruptBrightnessController:
         self.interrupt_count = 0
         self.last_interrupt_time = None
         
+        # 添加阈值更新相关变量
+        self.last_threshold_update_time = 0
+        self.threshold_update_interval = 5  # 5秒更新一次阈值
+    
     def setup_gpio(self):
         """设置GPIO中断"""
         GPIO.setmode(GPIO.BCM)
@@ -141,31 +145,33 @@ class InterruptBrightnessController:
         logging.info(f"GPIO{self.INT_PIN}中断配置完成")
     
     def interrupt_callback(self, channel):
-        """GPIO中断回调函数"""
+        """GPIO中断回调函数 - 改进版"""
         current_time = time.time()
         
         # 防抖：忽略过于频繁的中断
-        if self.last_interrupt_time and (current_time - self.last_interrupt_time) < 0.1:
+        if self.last_interrupt_time and (current_time - self.last_interrupt_time) < 0.05:
             return
         
         self.last_interrupt_time = current_time
         self.interrupt_count += 1
         
         try:
-            # 读取当前状态
+            # 先读取结果寄存器清除中断
+            result = self.opt3001.read_register(OPT3001_I2C.REG_RESULT)
+            
+            # 读取配置寄存器
             config = self.opt3001.read_register(OPT3001_I2C.REG_CONFIG)
-            lux = self.opt3001.read_lux()
+            
+            # 从结果寄存器计算光照度
+            exponent = (result & 0xF000) >> 12
+            mantissa = result & 0x0FFF
+            lux = 0.01 * (2 ** exponent) * mantissa
             
             logging.debug(f"中断 #{self.interrupt_count}: 光照度={lux:.1f} lux, 配置=0x{config:04X}")
             
-            # 检查中断类型
-            if config & 0x0020:  # FL: 低限标志
-                logging.info(f"光照度低于阈值: {lux:.1f} lux")
-            if config & 0x0040:  # FH: 高限标志
-                logging.info(f"光照度高于阈值: {lux:.1f} lux")
-            
             # 更新平滑值
             smoothed = self.smooth_lux(lux)
+            self.saved_smoothed_lux = smoothed
             
             # 计算新的目标亮度
             new_target = self.calculate_brightness(smoothed)
@@ -174,27 +180,107 @@ class InterruptBrightnessController:
             with self.brightness_lock:
                 if abs(new_target - self.target_brightness) > self.brightness_deadzone:
                     self.target_brightness = new_target
-                    self.transition_start_time = None  # 重新开始过渡
+                    self.transition_start_time = None
                     logging.info(f"光照度: {lux:.1f} lux (平滑: {smoothed:.1f}), 目标亮度: {new_target:.1f}%")
             
             # 基于新的光照度重新配置阈值
             self.configure_thresholds(smoothed)
             
-            # 清除中断标志（通过读取结果寄存器）
-            self.opt3001.read_register(OPT3001_I2C.REG_RESULT)
+            # 更新阈值更新时间
+            self.last_threshold_update_time = current_time
+            
+            # 如果有中断标志，重新配置中断模式
+            if config & 0x0060:  # FL或FH标志
+                self.opt3001.configure_interrupt()
             
         except Exception as e:
             logging.error(f"处理中断时出错: {e}")
     
+    def configure_continuous(self):
+        """配置为连续测量模式（无中断）"""
+        self.write_register(self.REG_CONFIG, self.CONFIG_CONT_MODE)
+        time.sleep(0.1)
+    
+    def configure_interrupt(self):
+        """配置为中断模式"""
+        self.write_register(self.REG_CONFIG, self.CONFIG_INT_MODE)
+        time.sleep(0.1)
+    
+    def read_lux(self):
+        """读取光照度值"""
+        raw = self.read_register(self.REG_RESULT)
+        
+        # 提取指数和尾数
+        exponent = (raw & 0xF000) >> 12
+        mantissa = raw & 0x0FFF
+        
+        # 计算lux值
+        lux = 0.01 * (2 ** exponent) * mantissa
+        return lux
+    
+    def calculate_threshold_register(self, lux_value):
+        """计算阈值寄存器值"""
+        exp = 0
+        while lux_value > 0.01 * (2 ** exp) * 0xFFF and exp < 15:
+            exp += 1
+        
+        mantissa = int(lux_value / (0.01 * (2 ** exp)))
+        mantissa = min(mantissa, 0xFFF)
+        
+        return (exp << 12) | mantissa
+    
+    def set_thresholds(self, low_lux, high_lux):
+        """设置中断阈值"""
+        low_value = self.calculate_threshold_register(low_lux)
+        high_value = self.calculate_threshold_register(high_lux)
+        
+        self.write_register(self.REG_LOW_LIMIT, low_value)
+        self.write_register(self.REG_HIGH_LIMIT, high_value)
+        
+        logging.info(f"设置中断阈值: {low_lux:.1f} - {high_lux:.1f} lux")
+
     def configure_thresholds(self, current_lux):
-        """基于当前光照度配置中断阈值"""
-        # 计算阈值
-        low_threshold = max(0.01, current_lux * (1 - self.threshold_factor))
-        high_threshold = min(83865.0, current_lux * (1 + self.threshold_factor))
+        """基于当前光照度配置中断阈值 - 动态版本"""
+        # 根据光照度范围动态调整因子
+        if current_lux < 20:
+            factor = 0.6  # 极暗环境，更大的触发范围
+        elif current_lux < 50:
+            factor = 0.5  # 暗环境
+        elif current_lux < 200:
+            factor = 0.4  # 较暗环境
+        elif current_lux < 1000:
+            factor = 0.3  # 正常环境
+        else:
+            factor = 0.25  # 明亮环境，更精细的控制
+        
+        # 计算初始阈值
+        low_threshold = current_lux * (1 - factor)
+        high_threshold = current_lux * (1 + factor)
+        
+        # 确保最小阈值范围，防止在极暗环境下阈值设置错误
+        if current_lux < 20:
+            # 在极暗环境下，确保有合理的阈值范围
+            low_threshold = max(0.01, current_lux * 0.4)
+            high_threshold = max(current_lux * 3, 50.0)
+        elif current_lux < 100:
+            # 在较暗环境下，确保有足够的阈值范围
+            min_range = 50.0
+            if high_threshold - low_threshold < min_range:
+                high_threshold = current_lux + min_range / 2
+                low_threshold = max(0.01, current_lux - min_range / 2)
+        
+        # 最终验证：确保高阈值大于低阈值
+        if high_threshold <= low_threshold:
+            high_threshold = low_threshold + 10.0
+        
+        # 限制范围
+        low_threshold = max(0.01, low_threshold)
+        high_threshold = min(83865.0, high_threshold)
         
         # 设置阈值
         self.opt3001.set_thresholds(low_threshold, high_threshold)
-    
+        logging.info(f"设置中断阈值: {low_threshold:.1f} - {high_threshold:.1f} lux (当前: {current_lux:.1f} lux, 因子: {factor*100:.1f}%)")
+
     def find_backlight(self):
         """查找背光设备 - 只绑定DSI屏幕"""
         found = False
@@ -205,17 +291,8 @@ class InterruptBrightnessController:
                 if 'dsi' in device.name.lower():
                     self.backlight_device = device
                     logging.info(f"找到DSI背光设备: {device}")
-                    
-                    # 读取当前亮度
-                    try:
-                        current = self.get_current_brightness_percent()
-                        self.current_brightness = float(current)
-                        self.target_brightness = float(current)
-                        logging.info(f"当前屏幕亮度: {current:.1f}%")
-                        found = True
-                        break  # 找到DSI设备就停止
-                    except Exception as e:
-                        logging.error(f"读取亮度失败: {e}")
+                    found = True
+                    break  # 找到DSI设备就停止
         
         if not found:
             # 如果没找到DSI设备，列出所有可用设备供调试
@@ -366,6 +443,15 @@ class InterruptBrightnessController:
             self.smoothed_lux = initial_lux
             logging.info(f"初始光照度: {initial_lux:.1f} lux")
             
+            # 根据初始光照度立即设置屏幕亮度
+            initial_brightness = self.calculate_brightness(initial_lux)
+            logging.info(f"根据光照度设置初始亮度: {initial_brightness:.1f}%")
+            
+            # 直接设置亮度，不需要过渡
+            self.current_brightness = initial_brightness
+            self.target_brightness = initial_brightness
+            self.set_brightness_immediate(initial_brightness)
+            
             # 设置初始阈值
             self.configure_thresholds(initial_lux)
             
@@ -384,12 +470,20 @@ class InterruptBrightnessController:
         logging.info("OPT3001 中断驱动亮度控制服务已启动")
         logging.info(f"等待GPIO{self.INT_PIN}中断...")
         
-        # 主线程只需要等待，所有工作都在中断回调中完成
+        # 添加定期检查相关变量
+        self.last_check_time = time.time()
+        self.check_interval = 5  # 5秒检查一次
+        self.saved_smoothed_lux = initial_lux
+        
+        # 主线程循环
         try:
             while self.running:
-                time.sleep(1)  # 主线程休眠，降低CPU使用率
+                time.sleep(0.5)  # 短暂睡眠
                 
-                # 可以在这里添加一些状态监控
+                # 定期检查
+                self.periodic_check()
+                
+                # 状态监控
                 if self.interrupt_count > 0 and self.interrupt_count % 10 == 0:
                     logging.debug(f"已处理 {self.interrupt_count} 次中断")
                 
@@ -405,6 +499,122 @@ class InterruptBrightnessController:
             self.transition_thread.join(timeout=2)
         
         return 0
+
+    def periodic_check(self):
+        """定期检查光照度和更新阈值"""
+        current_time = time.time()
+        
+        # 定期检查光照度变化
+        if current_time - self.last_check_time >= self.check_interval:
+            self.last_check_time = current_time
+            
+            try:
+                # 主动读取光照度
+                lux = self.opt3001.read_lux()
+                smoothed = self.smooth_lux(lux)
+                
+                # 检查是否有显著变化
+                if self.saved_smoothed_lux is not None:
+                    change_ratio = abs(smoothed - self.saved_smoothed_lux) / self.saved_smoothed_lux
+                    if change_ratio > 0.5:  # 变化超过50%
+                        logging.info(f"定期检查发现光照度显著变化: {self.saved_smoothed_lux:.1f} -> {smoothed:.1f} lux")
+                        
+                        # 更新状态
+                        self.saved_smoothed_lux = smoothed
+                        new_target = self.calculate_brightness(smoothed)
+                        
+                        with self.brightness_lock:
+                            if abs(new_target - self.target_brightness) > self.brightness_deadzone:
+                                self.target_brightness = new_target
+                                self.transition_start_time = None
+                                logging.info(f"更新目标亮度: {new_target:.1f}%")
+                    
+                    # 重新配置阈值
+                    self.configure_thresholds(smoothed)
+                    self.last_threshold_update_time = current_time
+                    
+                    # 清除可能的锁存中断
+                    self.opt3001.read_register(OPT3001_I2C.REG_RESULT)
+                    self.opt3001.configure_interrupt()
+                else:
+                    self.saved_smoothed_lux = smoothed
+                    
+            except Exception as e:
+                logging.error(f"定期检查时出错: {e}")
+        
+        # 定期更新阈值，即使光照度没有显著变化
+        if current_time - self.last_threshold_update_time >= self.threshold_update_interval:
+            self.last_threshold_update_time = current_time
+            
+            try:
+                # 读取当前光照度
+                lux = self.opt3001.read_lux()
+                smoothed = self.smooth_lux(lux)
+                
+                # 更新平滑值
+                self.saved_smoothed_lux = smoothed
+                
+                logging.info(f"定期更新阈值，当前光照度: {smoothed:.1f} lux")
+                
+                # 重新配置阈值
+                self.configure_thresholds(smoothed)
+                
+                # 清除可能的锁存中断并重新配置
+                self.opt3001.read_register(OPT3001_I2C.REG_RESULT)
+                self.opt3001.configure_interrupt()
+                
+            except Exception as e:
+                logging.error(f"更新阈值时出错: {e}")
+
+def find_backlight(self):
+    """查找背光设备 - 只绑定DSI屏幕"""
+    found = False
+    
+    for device in self.backlight_path.iterdir():
+        if device.is_dir():
+            # 只使用包含'dsi'的设备，跳过fb_st7789v
+            if 'dsi' in device.name.lower():
+                self.backlight_device = device
+                logging.info(f"找到DSI背光设备: {device}")
+                found = True
+                break  # 找到DSI设备就停止
+    
+    if not found:
+        # 如果没找到DSI设备，列出所有可用设备供调试
+        logging.error("未找到DSI背光设备")
+        logging.info("可用的背光设备:")
+        for device in self.backlight_path.iterdir():
+            if device.is_dir():
+                logging.info(f"  - {device.name}")
+    
+    return found
+
+def run(self):
+    """主循环 - 改进版"""
+    # ... 原有初始化代码 ...
+    
+    # 记录初始时间
+    self.last_check_time = time.time()
+    self.last_threshold_update_time = time.time()
+    self.saved_smoothed_lux = initial_lux
+    
+    # 主线程循环
+    try:
+        while self.running:
+            time.sleep(0.5)  # 短暂睡眠
+            
+            # 定期检查（包含阈值更新）
+            self.periodic_check()
+            
+            # 状态监控
+            if self.interrupt_count > 0 and self.interrupt_count % 10 == 0:
+                logging.debug(f"已处理 {self.interrupt_count} 次中断")
+                
+    except KeyboardInterrupt:
+        logging.info("收到退出信号")
+        self.running = False
+    
+    # ... 清理代码 ...
 
 if __name__ == "__main__":
     import argparse
