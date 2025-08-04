@@ -14,3 +14,8 @@ Module.symvers
 *.dtbo
 
 .vscode/
+
+# ambient
+drivers/ambient/config_opt3001.sh
+drivers/ambient/test_opt3001.sh
+services/ambient/opt3001-daemon

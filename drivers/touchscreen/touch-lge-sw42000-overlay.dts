@@ -5,29 +5,28 @@
 /plugin/;
 
 / {
-	compatible = "brcm,bcm2712";
+    compatible = "brcm,bcm2712";
 
-	fragment@0 {
-		target = <&i2c1>;
+    fragment@0 {
+        target = <&i2c1>;
 
-		__overlay__ {
-			#address-cells = <1>;
-	    	#size-cells = <0>;
-				status = "okay";
-
+        __overlay__ {
+            #address-cells = <1>;
+            #size-cells = <0>;
+            status = "okay";
+            
             sw42000: touchscreen@28 {
                 compatible = "lge_sub,sw42000_sub";
                 reg = <0x28>;
                 status = "okay";
 
-                // GPIO configuration (GPIO_ACTIVE_LOW = 1)
-                reset-gpios = <&gpio 27 0>; // Reset GPIO 27, active low
-                irq-gpios = <&gpio 17 0>; // IRQ GPIO 17, active low
+                reset-gpios = <&gpio 25 1>;  // GPIO 25, active low
+                irq-gpios = <&gpio 5 0>;    // GPIO 5, active high
 
-                // Interrupt configuration (IRQ_TYPE_EDGE_FALLING = 2)
-                // interrupt-parent = <&gpio>;
-                // interrupts = <17 2>; // GPIO 17, edge falling
-                // interrupt-names = "touch";
+                // 启用中断配置
+                interrupt-parent = <&gpio>;
+                interrupts = <5 2>;  // GPIO 5, falling edge
+                interrupt-names = "touch";
 
                 // Touchscreen properties
                 touchscreen-size-x = <1080>;
@@ -46,16 +45,36 @@
                 max_orientation = <90>;
                 max_id = <10>;
                 
-                // Hardware timing
-                hw_reset_delay = <40>;
-                sw_reset_delay = <40>;
+                // 增加硬件延时
+                hw_reset_delay = <100>;
+                sw_reset_delay = <100>;
 
                 // Feature flags
                 wakeup-source;
                 linux,input-no-autorepeat;
-			};
-		};
-	};
+            };
+        };
+    };
 
-    
+    // 确保GPIO引脚不被其他设备占用
+    fragment@1 {
+        target = <&gpio>;
+        __overlay__ {
+            sw42000_pins: sw42000_pins {
+                brcm,pins = <5 25>;  // Updated GPIO pin for irq
+                brcm,function = <0 1>; // GPIO5=input, GPIO25=output
+                brcm,pull = <2 0>;     // GPIO5=pull-up, GPIO25=no-pull
+            };
+        };
+    };
+
+    // I2C1配置
+    fragment@2 {
+        target = <&i2c1>;
+        __overlay__ {
+            pinctrl-names = "default";
+            pinctrl-0 = <&i2c1_pins>;
+            status = "okay";
+        };
+    };
 };
