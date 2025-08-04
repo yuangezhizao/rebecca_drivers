@@ -243,12 +243,12 @@ int sw42000_read_touch_data(struct sw42000_data *ts)
         /* 事件类型3表示离开，其他表示触摸 */
         if (touch_data->event == 3) {
             ts->touch_points[i].status = 0; // 离开
-            dev_info(&ts->client->dev, "Touch %d: RELEASE id=%d, x=%d, y=%d\n",
-                     i, touch_data->track_id, x, y);
+            // dev_info(&ts->client->dev, "Touch %d: RELEASE id=%d, x=%d, y=%d\n",
+            //          i, touch_data->track_id, x, y);
         } else {
             ts->touch_points[i].status = 1; // 触摸
-            dev_info(&ts->client->dev, "Touch %d: PRESS id=%d, x=%d, y=%d, pressure=%d, event=%d\n",
-                     i, touch_data->track_id, x, y, touch_data->pressure, touch_data->event);
+            // dev_info(&ts->client->dev, "Touch %d: PRESS id=%d, x=%d, y=%d, pressure=%d, event=%d\n",
+            //          i, touch_data->track_id, x, y, touch_data->pressure, touch_data->event);
         }
     }
 
@@ -284,8 +284,8 @@ void sw42000_report_touch_data(struct sw42000_data *ts)
             input_report_abs(ts->input_dev, ABS_MT_PRESSURE, point->pressure);
             input_report_abs(ts->input_dev, ABS_MT_TRACKING_ID, point->id);
             
-            dev_info(&ts->client->dev, "MT Touch: slot=%d, id=%d, x=%d, y=%d, pressure=%d\n",
-                     i, point->id, point->x, point->y, point->pressure);
+            // dev_info(&ts->client->dev, "MT Touch: slot=%d, id=%d, x=%d, y=%d, pressure=%d\n",
+            //          i, point->id, point->x, point->y, point->pressure);
         } else {
             /* 触摸释放 */
             input_mt_report_slot_state(ts->input_dev, MT_TOOL_FINGER, false);
@@ -297,11 +297,11 @@ void sw42000_report_touch_data(struct sw42000_data *ts)
         if (any_active_touch) {
             /* 有触摸时发送特殊事件隐藏鼠标指针 */
             input_report_key(ts->input_dev, BTN_TOOL_FINGER, 1);
-            dev_info(&ts->client->dev, "Multi-touch: TOUCH START - Hide cursor\n");
+            // dev_info(&ts->client->dev, "Multi-touch: TOUCH START - Hide cursor\n");
         } else {
             /* 无触摸时发送特殊事件显示鼠标指针 */
             input_report_key(ts->input_dev, BTN_TOOL_FINGER, 0);
-            dev_info(&ts->client->dev, "Multi-touch: TOUCH END - Show cursor\n");
+            // dev_info(&ts->client->dev, "Multi-touch: TOUCH END - Show cursor\n");
         }
         last_any_touch = any_active_touch;
     }
