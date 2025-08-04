@@ -196,21 +196,36 @@ class InterruptBrightnessController:
         self.opt3001.set_thresholds(low_threshold, high_threshold)
     
     def find_backlight(self):
-        """查找背光设备"""
+        """查找背光设备 - 只绑定DSI屏幕"""
+        found = False
+        
         for device in self.backlight_path.iterdir():
             if device.is_dir():
-                self.backlight_device = device
-                logging.info(f"找到背光设备: {device}")
-                # 读取当前亮度
-                try:
-                    current = self.get_current_brightness_percent()
-                    self.current_brightness = float(current)
-                    self.target_brightness = float(current)
-                    logging.info(f"当前屏幕亮度: {current:.1f}%")
-                except:
-                    pass
-                return True
-        return False
+                # 只使用包含'dsi'的设备，跳过fb_st7789v
+                if 'dsi' in device.name.lower():
+                    self.backlight_device = device
+                    logging.info(f"找到DSI背光设备: {device}")
+                    
+                    # 读取当前亮度
+                    try:
+                        current = self.get_current_brightness_percent()
+                        self.current_brightness = float(current)
+                        self.target_brightness = float(current)
+                        logging.info(f"当前屏幕亮度: {current:.1f}%")
+                        found = True
+                        break  # 找到DSI设备就停止
+                    except Exception as e:
+                        logging.error(f"读取亮度失败: {e}")
+        
+        if not found:
+            # 如果没找到DSI设备，列出所有可用设备供调试
+            logging.error("未找到DSI背光设备")
+            logging.info("可用的背光设备:")
+            for device in self.backlight_path.iterdir():
+                if device.is_dir():
+                    logging.info(f"  - {device.name}")
+        
+        return found
     
     def get_max_brightness(self):
         """获取最大亮度值"""
