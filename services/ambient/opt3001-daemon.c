@@ -358,11 +358,12 @@ double get_current_brightness(void) {
     return 50.0;
 }
 
-// 查找背光设备
+// 查找背光设备，只绑定DSI屏幕
 int find_backlight(void) {
     DIR *dir;
     struct dirent *ent;
-    char path[256];
+    char path[512];  // 增大缓冲区
+    int found = 0;
     
     dir = opendir("/sys/class/backlight");
     if (dir == NULL) {
@@ -373,33 +374,41 @@ int find_backlight(void) {
     while ((ent = readdir(dir)) != NULL) {
         if (ent->d_name[0] == '.') continue;
         
-        snprintf(path, sizeof(path), "/sys/class/backlight/%s", ent->d_name);
-        backlight_path = strdup(path);
-        
-        // 读取最大亮度
-        char max_path[512];
-        snprintf(max_path, sizeof(max_path), "%s/max_brightness", backlight_path);
-        
-        FILE *fp = fopen(max_path, "r");
-        if (fp) {
-            fscanf(fp, "%d", &max_brightness);
-            fclose(fp);
+        // 只查找DSI设备，跳过fb_st7789v
+        if (strstr(ent->d_name, "dsi") != NULL) {
+            snprintf(path, sizeof(path), "/sys/class/backlight/%s", ent->d_name);
+            backlight_path = strdup(path);
             
-            // 读取当前亮度
-            double current = get_current_brightness();
-            state.current_brightness = current;
-            state.target_brightness = current;
+            // 读取最大亮度
+            char max_path[512];
+            snprintf(max_path, sizeof(max_path), "%s/max_brightness", backlight_path);
             
-            syslog(LOG_INFO, "找到背光设备: %s, 最大亮度: %d, 当前亮度: %.1f%%", 
-                   backlight_path, max_brightness, current);
-            closedir(dir);
-            return 0;
+            FILE *fp = fopen(max_path, "r");
+            if (fp) {
+                fscanf(fp, "%d", &max_brightness);
+                fclose(fp);
+                
+                // 读取当前亮度
+                double current = get_current_brightness();
+                state.current_brightness = current;
+                state.target_brightness = current;
+                
+                syslog(LOG_INFO, "找到DSI背光设备: %s, 最大亮度: %d, 当前亮度: %.1f%%", 
+                       backlight_path, max_brightness, current);
+                found = 1;
+                break; 
+            }
         }
     }
     
     closedir(dir);
-    syslog(LOG_ERR, "未找到背光设备");
-    return -1;
+    
+    if (!found) {
+        syslog(LOG_ERR, "未找到DSI背光设备");
+        return -1;
+    }
+    
+    return 0;
 }
 
 // 设置屏幕亮度
