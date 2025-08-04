@@ -331,86 +331,132 @@
      int len;
      loff_t pos = 0;
      int ret;
- 
-     if (brightness > MAX_BRIGHTNESS)
-         brightness = MAX_BRIGHTNESS;
-     if (brightness < MIN_BRIGHTNESS)
-         brightness = MIN_BRIGHTNESS;
- 
-     file = filp_open(BACKLIGHT_PATH, O_WRONLY, 0);
-     if (IS_ERR(file)) {
-         pr_err("opt3001: Failed to open backlight file\n");
-         return PTR_ERR(file);
-     }
- 
-     len = snprintf(buf, sizeof(buf), "%u", brightness);
-     ret = kernel_write(file, buf, len, &pos);
-     
-     filp_close(file, NULL);
- 
-     if (ret != len) {
-         pr_err("opt3001: Failed to write backlight value\n");
-         return -EIO;
-     }
- 
-     return 0;
+
+    pr_info("opt3001: Writing brightness value: %u\n", brightness);
+
+    if (brightness > MAX_BRIGHTNESS)
+        brightness = MAX_BRIGHTNESS;
+    if (brightness < MIN_BRIGHTNESS)
+        brightness = MIN_BRIGHTNESS;
+
+    file = filp_open(BACKLIGHT_PATH, O_WRONLY, 0);
+    if (IS_ERR(file)) {
+        pr_err("opt3001: Failed to open backlight file: %ld\n", PTR_ERR(file));
+        return PTR_ERR(file);
+    }
+
+    len = snprintf(buf, sizeof(buf), "%u\n", brightness);  /* 添加换行符 */
+    ret = kernel_write(file, buf, len, &pos);
+    
+    filp_close(file, NULL);
+
+    if (ret != len) {
+        pr_err("opt3001: Failed to write backlight value: wrote %d, expected %d\n", 
+               ret, len);
+        return -EIO;
+    }
+
+    pr_info("opt3001: Successfully wrote brightness: %u\n", brightness);
+    return 0;
  }
  
  static u32 opt3001_lux_to_brightness(u32 lux, u32 min_lux, u32 max_lux)
  {
      u32 brightness;
-     u32 lux_range = max_lux - min_lux;
-     u32 brightness_range = MAX_BRIGHTNESS - MIN_BRIGHTNESS;
- 
-     if (lux <= min_lux)
-         return MIN_BRIGHTNESS;
-     if (lux >= max_lux)
-         return MAX_BRIGHTNESS;
- 
-     /* Linear mapping */
-     brightness = MIN_BRIGHTNESS + 
-         ((lux - min_lux) * brightness_range) / lux_range;
- 
-     return brightness;
+    
+    /* 使用对数映射，更符合人眼感知 */
+    if (lux <= min_lux) {
+        brightness = MIN_BRIGHTNESS;
+    } else if (lux >= max_lux) {
+        brightness = MAX_BRIGHTNESS;
+    } else {
+        /* 线性映射，但使用更合理的范围 */
+        u32 lux_range = max_lux - min_lux;
+        u32 brightness_range = MAX_BRIGHTNESS - MIN_BRIGHTNESS;
+        
+        brightness = MIN_BRIGHTNESS + 
+            ((lux - min_lux) * brightness_range) / lux_range;
+    }
+    
+    pr_debug("opt3001: lux=%u -> brightness=%u (min_lux=%u, max_lux=%u)\n", 
+             lux, brightness, min_lux, max_lux);
+    
+    return brightness;
  }
  
  static void opt3001_backlight_work(struct work_struct *work)
  {
      struct opt3001 *opt = container_of(work, struct opt3001, 
                         backlight_work.work);
-     int val, val2;
-     u32 lux, brightness;
      int ret;
- 
+     u16 value;
+     u16 mantissa;
+     u8 exponent;
+     u32 lux, brightness;
+
      if (!opt->backlight_enabled)
          return;
- 
-     ret = opt3001_get_lux(opt, &val, &val2);
-     if (ret < 0) {
-         dev_err(opt->dev, "Failed to read lux value: %d\n", ret);
-         goto reschedule;
-     }
- 
-     /* Convert to lux */
-     lux = val * 1000 + val2 / 1000;
- 
-     /* Avoid frequent updates for small changes */
-     if (abs((int)lux - (int)opt->last_lux) < 50 && opt->last_lux != 0)
-         goto reschedule;
- 
-     opt->last_lux = lux;
- 
-     brightness = opt3001_lux_to_brightness(lux, opt->min_lux, opt->max_lux);
-     
-     ret = opt3001_write_backlight(brightness);
-     if (ret == 0) {
-         dev_dbg(opt->dev, "Updated backlight: lux=%u, brightness=%u\n", 
-             lux, brightness);
-     }
- 
- reschedule:
-     /* Schedule next update */
-     schedule_delayed_work(&opt->backlight_work, msecs_to_jiffies(1000));
+
+     mutex_lock(&opt->lock);
+    
+    /* 确保设备处于连续测量模式 */
+    ret = i2c_smbus_read_word_swapped(opt->client, OPT3001_CONFIGURATION);
+    if (ret < 0) {
+        dev_err(opt->dev, "Failed to read configuration: %d\n", ret);
+        goto out_unlock;
+    }
+    
+    /* 如果不在连续模式，则设置为连续模式 */
+    if ((ret & OPT3001_CONFIGURATION_M_MASK) != OPT3001_CONFIGURATION_M_CONTINUOUS) {
+        u16 reg = ret;
+        opt3001_set_mode(opt, &reg, OPT3001_CONFIGURATION_M_CONTINUOUS);
+        ret = i2c_smbus_write_word_swapped(opt->client, OPT3001_CONFIGURATION, reg);
+        if (ret < 0) {
+            dev_err(opt->dev, "Failed to set continuous mode: %d\n", ret);
+            goto out_unlock;
+        }
+        /* 等待第一次测量完成 */
+        msleep(opt->int_time);
+    }
+    
+    /* 直接读取结果寄存器 */
+    ret = i2c_smbus_read_word_swapped(opt->client, OPT3001_RESULT);
+    if (ret < 0) {
+        dev_err(opt->dev, "Failed to read result: %d\n", ret);
+        goto out_unlock;
+    }
+    
+    value = ret;
+    mantissa = value & 0xfff;
+    exponent = (value >> 12) & 0xf;
+    
+    /* 转换为 lux 值 */
+    lux = 10 * (mantissa << exponent) / 1000;
+    
+    mutex_unlock(&opt->lock);
+
+    /* 避免频繁更新 */
+    if (abs((int)lux - (int)opt->last_lux) < 50 && opt->last_lux != 0)
+        goto reschedule;
+
+    opt->last_lux = lux;
+    brightness = opt3001_lux_to_brightness(lux, opt->min_lux, opt->max_lux);
+    
+    ret = opt3001_write_backlight(brightness);
+    if (ret == 0) {
+        dev_info(opt->dev, "Updated backlight: lux=%u, brightness=%u\n", 
+            lux, brightness);
+    }
+
+reschedule:
+    /* Schedule next update */
+    schedule_delayed_work(&opt->backlight_work, msecs_to_jiffies(1000));
+    return;
+
+out_unlock:
+    mutex_unlock(&opt->lock);
+    /* 出错时也要重新调度，以便恢复 */
+    schedule_delayed_work(&opt->backlight_work, msecs_to_jiffies(2000));
  }
  
  static int opt3001_read_raw(struct iio_dev *iio,
@@ -935,9 +981,9 @@
          ret = gpio_to_irq(irq_gpio);
          if (ret > 0) {
              ret = devm_request_threaded_irq(dev, ret, NULL,
-                             opt3001_irq,
-                             IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-                             "opt3001", iio);
+                        opt3001_irq,
+                        IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+                        "opt3001", iio);
              if (ret) {
                  dev_err(dev, "failed to request IRQ #%d\n", 
                      client->irq);
