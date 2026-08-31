@@ -1,0 +1,9 @@
+{
+  "name": "rebecca_drivers",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "user": "ubuntu",
+  "install": "./.cursor/install.sh"
+}
