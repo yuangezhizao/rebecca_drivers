@@ -1,0 +1,4 @@
+{
+  "name": "rebecca_drivers",
+  "install": "./.cursor/install.sh"
+}
